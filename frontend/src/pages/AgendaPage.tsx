@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Modal } from 'react-bootstrap';
 import { Calendar, dateFnsLocalizer, type EventProps, type ToolbarProps, type SlotInfo } from 'react-big-calendar';
 import {
@@ -9,6 +9,7 @@ import {
   startOfMonth,
   endOfMonth,
   endOfDay,
+  endOfWeek,
   isSameDay,
 } from 'date-fns';
 import { pt } from 'date-fns/locale';
@@ -164,13 +165,21 @@ function EventoCalendario({ event }: EventProps<EventoAgenda>) {
 // Barra de navegação customizada do calendário (substitui a toolbar padrão do
 // react-big-calendar), com apenas os botões de mês anterior/seguinte e o
 // rótulo do mês atual — não há seletor de vista porque só se usa a vista "month".
-function BarraCalendario({ label, onNavigate }: ToolbarProps<EventoAgenda>) {
+function BarraCalendario({ label, onNavigate, view, onView }: ToolbarProps<EventoAgenda>) {
   return (
-    <div className="d-flex align-items-center justify-content-center gap-3 mb-3">
+    <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
+      <div className="btn-group" role="group" aria-label="Alternar vista da agenda">
+        {(['month', 'week', 'day'] as const).map((vista) => (
+          <button key={vista} type="button" className={`btn btn-sm ${view === vista ? 'btn-success' : 'btn-outline-secondary'}`} aria-pressed={view === vista} onClick={() => onView(vista)}>
+            {{ month: 'Mês', week: 'Semana', day: 'Dia' }[vista]}
+          </button>
+        ))}
+      </div>
+      <div className="d-flex align-items-center justify-content-center gap-3 ms-auto">
       <button
         type="button"
         className="btn btn-sm btn-outline-secondary"
-        aria-label="Mês anterior"
+        aria-label={view === 'day' ? 'Dia anterior' : view === 'week' ? 'Semana anterior' : 'Mês anterior'}
         style={{ minWidth: '44px', minHeight: '44px' }}
         onClick={() => onNavigate('PREV')}
       >
@@ -180,12 +189,13 @@ function BarraCalendario({ label, onNavigate }: ToolbarProps<EventoAgenda>) {
       <button
         type="button"
         className="btn btn-sm btn-outline-secondary"
-        aria-label="Mês seguinte"
+        aria-label={view === 'day' ? 'Dia seguinte' : view === 'week' ? 'Semana seguinte' : 'Mês seguinte'}
         style={{ minWidth: '44px', minHeight: '44px' }}
         onClick={() => onNavigate('NEXT')}
       >
         <i className="bi bi-chevron-right"></i>
       </button>
+      </div>
     </div>
   );
 }
@@ -222,28 +232,45 @@ const AgendaPage = () => {
   const [viaturas, setViaturas] = useState<Viatura[]>([]);
   const [utentes, setUtentes] = useState<Utente[]>([]);
   const [carregando, setCarregando] = useState(true);
+  const [erroReferencias, setErroReferencias] = useState<string | null>(null);
 
   const [equipaId, setEquipaId] = useState<number | undefined>();
   const [viaturaId, setViaturaId] = useState<number | undefined>(
-    viaturaIdInicial ? Number(viaturaIdInicial) : undefined,
+    viaturaIdInicial && Number.isInteger(Number(viaturaIdInicial)) && Number(viaturaIdInicial) > 0
+      ? Number(viaturaIdInicial)
+      : undefined,
   );
   const [estadoVolta, setEstadoVolta] = useState<EstadoVolta | undefined>();
   const [profissionalId, setProfissionalId] = useState<number | undefined>(
-    profissionalIdInicial ? Number(profissionalIdInicial) : undefined,
+    profissionalIdInicial && Number.isInteger(Number(profissionalIdInicial)) && Number(profissionalIdInicial) > 0
+      ? Number(profissionalIdInicial)
+      : undefined,
   );
   const [utenteId, setUtenteId] = useState<number | undefined>(
-    utenteIdInicial ? Number(utenteIdInicial) : undefined,
+    utenteIdInicial && Number.isInteger(Number(utenteIdInicial)) && Number(utenteIdInicial) > 0
+      ? Number(utenteIdInicial)
+      : undefined,
   );
   const [estadoVisita, setEstadoVisita] = useState<EstadoVisita | undefined>();
 
   const [dataAtual, setDataAtual] = useState(new Date());
+  const [vistaCalendario, setVistaCalendario] = useState<'month' | 'week' | 'day'>('month');
   const [diaSelecionado, setDiaSelecionado] = useState<Date | null>(null);
   const [mostrarFormularioNovaVolta, setMostrarFormularioNovaVolta] = useState(false);
 
   // Intervalo [início, fim] do mês atualmente visível no calendário, usado
   // como filtro de datas em todos os pedidos à API. Só muda quando o mês
   // muda (dataAtual), não a cada render.
-  const intervalo = useMemo(() => ({
+  const intervalo = useMemo(() => {
+    const inicio = vistaCalendario === 'day' ? dataAtual
+      : vistaCalendario === 'week' ? startOfWeek(dataAtual, { locale: pt })
+        : startOfMonth(dataAtual);
+    const fim = vistaCalendario === 'day' ? dataAtual
+      : vistaCalendario === 'week' ? endOfWeek(dataAtual, { locale: pt })
+        : endOfMonth(dataAtual);
+    return { dataInicio: format(inicio, 'yyyy-MM-dd'), dataFim: format(fim, 'yyyy-MM-dd') };
+  }, [dataAtual, vistaCalendario]);
+  const intervaloMes = useMemo(() => ({
     dataInicio: format(startOfMonth(dataAtual), 'yyyy-MM-dd'),
     dataFim: format(endOfMonth(dataAtual), 'yyyy-MM-dd'),
   }), [dataAtual]);
@@ -258,7 +285,17 @@ const AgendaPage = () => {
       getEquipas().then(setEquipas),
       getViaturas().then(setViaturas),
       getUtentes().then(setUtentes),
-    ])).finally(() => setCarregando(false));
+    ]))
+      .then((resultados) => {
+        const falhas = resultados.filter((r) => r.status === 'rejected');
+        if (falhas.length > 0) {
+          console.error('Falha ao carregar dados de referência da Agenda:', falhas);
+          setErroReferencias(
+            'Não foi possível carregar todos os dados de referência (equipas, viaturas ou utentes) — alguns filtros podem aparecer incompletos.',
+          );
+        }
+      })
+      .finally(() => setCarregando(false));
   }, []);
 
   const equipaAtiva = useMemo(
@@ -324,14 +361,26 @@ const AgendaPage = () => {
   // e o de profissional só na vista Profissional (os dois nunca se aplicam
   // ao mesmo tempo). É um useCallback porque é chamado tanto pelo useEffect
   // de sincronização como manualmente depois de criar uma nova volta.
+  // Guarda de obsolescência: cada chamada a recarregarDadosVista() recebe um
+  // id próprio; só a resposta da chamada mais recente pode atualizar o
+  // estado. Sem isto, trocar rapidamente de mês/vista/filtro podia deixar o
+  // calendário a mostrar dados de um pedido anterior que respondesse depois
+  // do pedido mais recente (ex.: voltar ao mês anterior enquanto o pedido do
+  // mês seguinte ainda está em curso).
+  const pedidoDadosVistaIdRef = useRef(0);
+
   const recarregarDadosVista = useCallback(() => {
+    const idDoPedido = ++pedidoDadosVistaIdRef.current;
+
     if (vista === 'utente') {
       return getVisitasAgenda({
         ...intervalo,
         utenteId,
         estado: estadoVisita,
       })
-        .then(setVisitas)
+        .then((dados) => {
+          if (idDoPedido === pedidoDadosVistaIdRef.current) setVisitas(dados);
+        })
         .catch((erro) => console.error('Falha ao carregar visitas do utente:', erro));
     }
 
@@ -342,7 +391,9 @@ const AgendaPage = () => {
       viaturaId,
       estado: estadoVolta,
     })
-      .then(setVoltas)
+      .then((dados) => {
+        if (idDoPedido === pedidoDadosVistaIdRef.current) setVoltas(dados);
+      })
       .catch((erro) => console.error('Falha ao carregar voltas:', erro));
   }, [vista, intervalo, equipaId, profissionalId, viaturaId, estadoVolta, utenteId, estadoVisita]);
 
@@ -351,16 +402,26 @@ const AgendaPage = () => {
   // PainelConstrucaoRota (agendar nova volta) precisa de conhecer todas as
   // voltas/bloqueios do mês para detetar conflitos de agenda, mesmo que a
   // vista atual esteja filtrada a uma equipa ou profissional específico.
+  // Mesma guarda de obsolescência que recarregarDadosVista, para o mesmo
+  // problema ao trocar de mês rapidamente.
+  const pedidoMesIdRef = useRef(0);
+
   const recarregarVoltasEBloqueiosDoMes = useCallback(() => {
+    const idDoPedido = ++pedidoMesIdRef.current;
+
     return Promise.all([
-      getVoltas(intervalo)
-        .then(setVoltasDoMes)
+      getVoltas(intervaloMes)
+        .then((dados) => {
+          if (idDoPedido === pedidoMesIdRef.current) setVoltasDoMes(dados);
+        })
         .catch((erro) => console.error('Falha ao carregar voltas do mês:', erro)),
-      getBloqueiosViaturas(intervalo)
-        .then(setBloqueiosViaturas)
+      getBloqueiosViaturas(intervaloMes)
+        .then((dados) => {
+          if (idDoPedido === pedidoMesIdRef.current) setBloqueiosViaturas(dados);
+        })
         .catch((erro) => console.error('Falha ao carregar bloqueios de viaturas:', erro)),
     ]);
-  }, [intervalo]);
+  }, [intervaloMes]);
 
   // Dispara recarregarDadosVista sempre que a vista, o mês ou algum dos
   // filtros mudar (todos esses são dependências de recarregarDadosVista).
@@ -555,6 +616,18 @@ const AgendaPage = () => {
         )}
       </div>
 
+      {erroReferencias && (
+        <div className="alert alert-warning alert-dismissible" role="alert">
+          {erroReferencias}
+          <button
+            type="button"
+            className="btn-close"
+            onClick={() => setErroReferencias(null)}
+            aria-label="Fechar"
+          ></button>
+        </div>
+      )}
+
       {/* Separadores de perspetiva: Unidade / Profissional / Utente (RF19) */}
       <ul className="nav nav-pills flex-wrap gap-2 mb-3" aria-label="Perspetiva da agenda">
         <li className="nav-item">
@@ -691,7 +764,7 @@ const AgendaPage = () => {
         <section className="agenda-lista-mobile d-md-none mb-3" aria-labelledby="agenda-eventos-mobile-titulo">
           <div className="mb-2">
             <h2 id="agenda-eventos-mobile-titulo" className="h6 fw-semibold mb-1 text-capitalize">
-              Eventos de {format(dataAtual, 'MMMM yyyy', { locale: pt })}
+              Eventos {vistaCalendario === 'day' ? `de ${format(dataAtual, 'd MMMM yyyy', { locale: pt })}` : vistaCalendario === 'week' ? `da semana de ${format(startOfWeek(dataAtual, { locale: pt }), 'd MMM', { locale: pt })}` : `de ${format(dataAtual, 'MMMM yyyy', { locale: pt })}`}
             </h2>
             <p className="small text-muted mb-0">
               Toca num evento para abrir os detalhes. Usa o calendário abaixo para consultar ou planear outro dia.
@@ -779,8 +852,11 @@ const AgendaPage = () => {
             }}
             selectable
             onSelectSlot={(slot: SlotInfo) => abrirDia(slot.start)}
-            views={['month']}
+            views={['month', 'week', 'day']}
+            view={vistaCalendario}
+            onView={(view) => setVistaCalendario(view as 'month' | 'week' | 'day')}
             defaultView="month"
+            showAllEvents
             messages={MENSAGENS_PT}
             style={{ height: 'auto', minHeight: '600px' }}
           />

@@ -1,6 +1,7 @@
 from datetime import date
 from typing import Optional
 
+import psycopg
 from fastapi import APIRouter, Depends, HTTPException
 from psycopg.errors import UniqueViolation
 
@@ -17,38 +18,19 @@ router = APIRouter(prefix="/viaturas", tags=["viaturas"])
 
 
 def _obter_viatura(viatura_id: int, conn):
-    # Recarrega uma única viatura (incluindo a equipa a que está associada
-    # como viatura habitual, se alguma) depois de uma criação/edição, para
-    # a resposta refletir o estado gravado na BD.
-    query = """
-        SELECT v.id, v.matricula, v.designacao, v.tipo_motorizacao, v.lugares,
-               v.autonomia, v.unidade_autonomia, v.estado,
-               v.data_ultima_revisao, v.periodicidade_revisao_meses,
-               e.codigo AS equipa_codigo
-        FROM viatura v
-        LEFT JOIN equipa e ON e.viatura_habitual_id = v.id
-        WHERE v.id = %s
-    """
-    return conn.execute(query, (viatura_id,)).fetchone()
-
-
-def _associar_equipa(viatura_id: int, equipa_codigo: Optional[str], conn):
-    # A relação "viatura habitual de uma equipa" é guardada do lado da
-    # equipa (equipa.viatura_habitual_id), não da viatura, e é 1:1: uma
-    # viatura só pode ser a habitual de uma equipa de cada vez. Por isso,
-    # antes de associar a equipa pedida, desassocia primeiro qualquer
-    # equipa que atualmente aponte para esta viatura — senão ficariam duas
-    # equipas a reivindicar a mesma viatura habitual. Se equipa_codigo vier
-    # vazio/None, o resultado é simplesmente remover a associação.
-    conn.execute(
-        "UPDATE equipa SET viatura_habitual_id = NULL WHERE viatura_habitual_id = %s",
+    # A viatura pertence à frota; a sua utilização é escolhida por volta,
+    # independentemente da equipa que executa as visitas.
+    return conn.execute(
+        """
+        SELECT id, matricula, designacao, tipo_motorizacao, lugares,
+               capacidade_deposito, unidade_deposito,
+               autonomia, unidade_autonomia, estado,
+               data_ultima_revisao, periodicidade_revisao_meses
+        FROM viatura
+        WHERE id = %s
+        """,
         (viatura_id,),
-    )
-    if equipa_codigo:
-        conn.execute(
-            "UPDATE equipa SET viatura_habitual_id = %s WHERE codigo = %s",
-            (viatura_id, equipa_codigo),
-        )
+    ).fetchone()
 
 
 @router.get("", response_model=list[ViaturaResumo])
@@ -57,13 +39,12 @@ def listar(conn=Depends(get_conn), utilizador: dict = Depends(get_current_user))
     # utilizador — a frota é informação partilhada, só as voltas/visitas é
     # que são filtradas por equipa do utilizador.
     query = """
-        SELECT v.id, v.matricula, v.designacao, v.tipo_motorizacao, v.lugares,
-               v.autonomia, v.unidade_autonomia, v.estado,
-               v.data_ultima_revisao, v.periodicidade_revisao_meses,
-               e.codigo AS equipa_codigo
-        FROM viatura v
-        LEFT JOIN equipa e ON e.viatura_habitual_id = v.id
-        ORDER BY v.matricula
+        SELECT id, matricula, designacao, tipo_motorizacao, lugares,
+               capacidade_deposito, unidade_deposito,
+               autonomia, unidade_autonomia, estado,
+               data_ultima_revisao, periodicidade_revisao_meses
+        FROM viatura
+        ORDER BY matricula
     """
     return conn.execute(query).fetchall()
 
@@ -74,19 +55,19 @@ def criar(
     conn=Depends(get_conn),
     utilizador: dict = Depends(get_current_user),
 ):
-    # Cria a viatura e, se for indicado um código de equipa, associa-a já
-    # como viatura habitual dessa equipa — tudo na mesma transação, para a
-    # resposta (via _obter_viatura) já vir com a associação aplicada.
+    # Cria uma viatura na frota global, sem associação a equipa.
+    # A viatura concreta é escolhida ao criar cada volta.
     try:
         with conn.transaction():
             novo_id = conn.execute(
                 """
                 INSERT INTO viatura (
                     matricula, designacao, tipo_motorizacao, lugares,
+                    capacidade_deposito, unidade_deposito,
                     autonomia, unidade_autonomia, estado,
                     data_ultima_revisao, periodicidade_revisao_meses
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING id
                 """,
                 (
@@ -94,6 +75,8 @@ def criar(
                     dados.designacao,
                     dados.tipo_motorizacao,
                     dados.lugares,
+                    dados.capacidade_deposito,
+                    dados.unidade_deposito,
                     dados.autonomia,
                     dados.unidade_autonomia,
                     dados.estado,
@@ -102,12 +85,11 @@ def criar(
                 ),
             ).fetchone()["id"]
 
-            if dados.equipa_codigo:
-                _associar_equipa(novo_id, dados.equipa_codigo, conn)
-
             viatura = _obter_viatura(novo_id, conn)
     except UniqueViolation as erro:
         raise HTTPException(status_code=409, detail="Já existe uma viatura com esta matrícula.") from erro
+    except psycopg.Error as erro:
+        raise HTTPException(status_code=400, detail=str(erro).split("\n", 1)[0]) from erro
 
     return viatura
 
@@ -178,10 +160,7 @@ def editar(
     conn=Depends(get_conn),
     utilizador: dict = Depends(get_current_user),
 ):
-    # Atualiza os dados da viatura e reaplica a associação à equipa pedida
-    # (dados.equipa_codigo é o estado final pretendido, incluindo "nenhuma
-    # equipa" quando vier vazio/None — _associar_equipa trata isso como
-    # remoção da associação atual).
+    # Atualiza apenas os atributos da viatura; não altera equipas nem voltas.
     try:
         with conn.transaction():
             cursor = conn.execute(
@@ -191,6 +170,8 @@ def editar(
                     designacao = %s,
                     tipo_motorizacao = %s,
                     lugares = %s,
+                    capacidade_deposito = %s,
+                    unidade_deposito = %s,
                     autonomia = %s,
                     unidade_autonomia = %s,
                     estado = %s,
@@ -203,6 +184,8 @@ def editar(
                     dados.designacao,
                     dados.tipo_motorizacao,
                     dados.lugares,
+                    dados.capacidade_deposito,
+                    dados.unidade_deposito,
                     dados.autonomia,
                     dados.unidade_autonomia,
                     dados.estado,
@@ -215,10 +198,11 @@ def editar(
             if cursor.rowcount == 0:
                 raise HTTPException(status_code=404, detail="Viatura não encontrada")
 
-            _associar_equipa(viatura_id, dados.equipa_codigo, conn)
             viatura = _obter_viatura(viatura_id, conn)
     except UniqueViolation as erro:
         raise HTTPException(status_code=409, detail="Já existe uma viatura com esta matrícula.") from erro
+    except psycopg.Error as erro:
+        raise HTTPException(status_code=400, detail=str(erro).split("\n", 1)[0]) from erro
 
     return viatura
 
@@ -246,11 +230,8 @@ def apagar(
         conn.execute("UPDATE viatura SET estado = 'INATIVA' WHERE id = %s", (viatura_id,))
         return {"id": viatura_id, "apagada": False, "desativada": True}
 
-    # Viatura sem qualquer volta associada: pode ser apagada de facto.
-    # Antes de apagar, limpa as referências que apontam para ela (a
-    # associação como viatura habitual de uma equipa, e os seus próprios
-    # bloqueios) para o DELETE não falhar por chave estrangeira.
-    conn.execute("UPDATE equipa SET viatura_habitual_id = NULL WHERE viatura_habitual_id = %s", (viatura_id,))
+    # Sem voltas históricas: remover bloqueios da frota antes do DELETE.
+    # Não existe qualquer associação permanente a equipas.
     conn.execute("DELETE FROM viatura_bloqueio WHERE viatura_id = %s", (viatura_id,))
     conn.execute("DELETE FROM viatura WHERE id = %s", (viatura_id,))
     return {"id": viatura_id, "apagada": True, "desativada": False}
@@ -275,6 +256,29 @@ def criar_bloqueio(
         raise HTTPException(
             status_code=400,
             detail="A data de fim não pode ser anterior à data de início.",
+        )
+
+    # viatura_bloqueio não está ligada ao trigger de integridade operacional
+    # (esse só cobre viatura_indisponibilidade, a tabela mais antiga e
+    # diferente desta) — sem esta verificação, um bloqueio podia ser
+    # registado sobre uma volta já confirmada/em curso sem que nada a
+    # revalidasse, deixando-a confirmada com a viatura indisponível.
+    conflito = conn.execute(
+        """
+        SELECT 1 FROM volta
+        WHERE viatura_id = %s AND estado IN ('CONFIRMADA', 'EM_CURSO')
+          AND data >= %s AND data <= %s
+        LIMIT 1
+        """,
+        (viatura_id, dados.data_inicio, data_fim),
+    ).fetchone()
+    if conflito:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Já existe uma volta confirmada ou em curso para esta viatura nesse período. "
+                "Reatribui essa volta a outra viatura antes de a bloquear."
+            ),
         )
 
     return conn.execute(

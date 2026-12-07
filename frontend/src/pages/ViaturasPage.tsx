@@ -11,7 +11,6 @@ import {
   removerBloqueioViatura,
   viaturaBloqueadaNoDia,
 } from '../services/viaturaService';
-import { getEquipas } from '../services/equipaService';
 import type {
   BloqueioViatura,
   EstadoViatura,
@@ -20,7 +19,6 @@ import type {
   UnidadeAutonomia,
   Viatura,
 } from '../types/viatura';
-import type { Equipa } from '../types/equipa';
 import EcraCarregamento from '../components/EcraCarregamento';
 import ModalConfirmacao from '../components/ModalConfirmacao';
 import { comAtrasoMinimo } from '../utils/comAtrasoMinimo';
@@ -72,11 +70,10 @@ const formatarDataParaInput = (dataStr?: string | null) => {
 };
 
 // Gestão de frota: lista de viaturas com os respetivos dados (combustível,
-// autonomia, revisões, equipa associada) e dois modais — um para criar/editar
+// autonomia e revisões) e dois modais — um para criar/editar
 // uma viatura, outro para gerir os bloqueios/impedimentos por dia de cada viatura.
 const ViaturasPage: React.FC = () => {
   const [viaturas, setViaturas] = useState<Viatura[]>([]);
-  const [equipas, setEquipas] = useState<Equipa[]>([]);
   const [bloqueios, setBloqueios] = useState<BloqueioViatura[]>([]);
   const [carregando, setCarregando] = useState(true);
   const [filtroEstado, setFiltroEstado] = useState<'TODAS' | EstadoViatura>('TODAS');
@@ -87,6 +84,7 @@ const ViaturasPage: React.FC = () => {
   const [aGuardar, setAGuardar] = useState(false);
   const [aApagarId, setAApagarId] = useState<number | null>(null);
   const [avisoApagar, setAvisoApagar] = useState<string | null>(null);
+  const [erroApi, setErroApi] = useState<string | null>(null);
   const [viaturaParaApagar, setViaturaParaApagar] = useState<Viatura | null>(null);
 
   // Modal de bloqueios por dia (impedimentos)
@@ -103,34 +101,17 @@ const ViaturasPage: React.FC = () => {
 
   const navigate = useNavigate();
 
-  // Carrega viaturas, bloqueios e equipas em paralelo. Usa allSettled (em vez
-  // de all) para que a falha de um dos pedidos não impeça os outros dois de
-  // preencher o ecrã.
+  // Carrega viaturas e bloqueios; a frota não tem equipa associada.
   useEffect(() => {
-    comAtrasoMinimo(
-      Promise.allSettled([
-        getViaturas().then(setViaturas),
-        getBloqueiosViaturas().then(setBloqueios),
-        getEquipas().then(setEquipas),
-      ]),
-    ).finally(() => setCarregando(false));
+    comAtrasoMinimo(Promise.allSettled([getViaturas(), getBloqueiosViaturas()]))
+      .then(([resultadoViaturas, resultadoBloqueios]) => {
+        if (resultadoViaturas.status === 'fulfilled') setViaturas(resultadoViaturas.value);
+        else setErroApi('Não foi possível carregar as viaturas da API. Verifica a ligação ao servidor.');
+        if (resultadoBloqueios.status === 'fulfilled') setBloqueios(resultadoBloqueios.value);
+        else setErroApi('Não foi possível carregar os bloqueios de viaturas da API.');
+      })
+      .finally(() => setCarregando(false));
   }, []);
-
-  // Lista de equipas para o select do modal de edição. Se o backend ainda
-  // não tiver equipas carregadas (ou devolver lista vazia), cai-se para as
-  // três equipas fixas A/B/C como alternativa de recurso.
-  const codigosEquipas =
-    equipas.length > 0
-      ? equipas.map((eq) => ({ codigo: eq.codigo, label: `Equipa ${eq.codigo}` }))
-      : [
-          { codigo: 'A', label: 'Equipa A' },
-          { codigo: 'B', label: 'Equipa B' },
-          { codigo: 'C', label: 'Equipa C' },
-        ];
-
-  const nomeDaEquipa = (equipaCodigo: string | null) => {
-    return equipaCodigo ? `Equipa ${equipaCodigo}` : 'Sem equipa atribuída';
-  };
 
   // Badge colorido conforme o estado da viatura (ativa/em revisão/inativa).
   const getBadgeEstado = (estado: EstadoViatura) => {
@@ -164,7 +145,6 @@ const ViaturasPage: React.FC = () => {
       autonomia: 600,
       unidade_autonomia: 'KM',
       lugares: 5,
-      equipa_codigo: null,
       data_ultima_revisao: null,
       periodicidade_revisao_meses: 12,
       estado: 'OPERACIONAL',
@@ -235,6 +215,7 @@ const ViaturasPage: React.FC = () => {
     e.preventDefault();
     if (!viaturaEmEdicao) return;
     setAGuardar(true);
+    setErroApi(null);
 
     try {
       if (modoCriacao) {
@@ -246,6 +227,8 @@ const ViaturasPage: React.FC = () => {
         setViaturas((prev) => prev.map((v) => (v.id === atualizada.id ? atualizada : v)));
       }
       fecharModalEdicao();
+    } catch (erro) {
+      setErroApi(erro instanceof Error ? erro.message : 'Não foi possível guardar a viatura na API.');
     } finally {
       setAGuardar(false);
     }
@@ -331,7 +314,7 @@ const ViaturasPage: React.FC = () => {
         <div>
           <h1 className="h4 fw-bold text-dark mb-1">Viaturas</h1>
           <p className="text-muted mb-0 small">
-            Gestão de frota, combustível, autonomia, revisões, equipas e bloqueios por dia
+            Gestão de frota, combustível, autonomia, revisões e bloqueios por dia
           </p>
         </div>
         <button
@@ -350,6 +333,7 @@ const ViaturasPage: React.FC = () => {
           <button type="button" className="btn-close" onClick={() => setAvisoApagar(null)} aria-label="Fechar"></button>
         </div>
       )}
+      {erroApi && <div className="alert alert-danger alert-dismissible" role="alert">{erroApi}<button type="button" className="btn-close" onClick={() => setErroApi(null)} aria-label="Fechar" /></div>}
 
       {/* Filtros por Estado */}
       <div className="d-flex flex-wrap gap-2 mb-3">
@@ -423,20 +407,6 @@ const ViaturasPage: React.FC = () => {
 
                 <div className="d-flex flex-wrap gap-3 mt-1 small text-muted">
                   <span>
-                    <i className="bi bi-people-fill me-1"></i>
-                    {viatura.equipa_codigo ? (
-                      <button
-                        type="button"
-                        className="btn btn-link btn-sm p-0 text-decoration-none text-success fw-medium"
-                        onClick={() => navigate('/equipas')}
-                      >
-                        {nomeDaEquipa(viatura.equipa_codigo)}
-                      </button>
-                    ) : (
-                      <span>Sem equipa atribuída</span>
-                    )}
-                  </span>
-                  <span>
                     <i className="bi bi-calendar-check me-1"></i>
                     Próxima revisão: {calcularProximaRevisao(viatura)}
                   </span>
@@ -508,7 +478,6 @@ const ViaturasPage: React.FC = () => {
                 <th className="fw-medium border-bottom-0 py-3">Combustível (Depósito)</th>
                 <th className="fw-medium border-bottom-0 py-3">Autonomia</th>
                 <th className="fw-medium border-bottom-0 py-3">Lugares</th>
-                <th className="fw-medium border-bottom-0 py-3">Equipa</th>
                 <th className="fw-medium border-bottom-0 py-3">Próxima Revisão</th>
                 <th className="fw-medium border-bottom-0 py-3">Estado / Impedimentos</th>
                 <th className="fw-medium border-bottom-0 pe-4 py-3 text-end">Ações</th>
@@ -533,19 +502,6 @@ const ViaturasPage: React.FC = () => {
                           : ''}
                     </td>
                     <td className="py-3 text-muted">{viatura.lugares}</td>
-                    <td className="py-3">
-                      {viatura.equipa_codigo ? (
-                        <button
-                          type="button"
-                          className="btn btn-link btn-sm p-0 text-decoration-none text-success fw-medium"
-                          onClick={() => navigate('/equipas')}
-                        >
-                          {nomeDaEquipa(viatura.equipa_codigo)}
-                        </button>
-                      ) : (
-                        <span className="text-muted">Sem equipa atribuída</span>
-                      )}
-                    </td>
                     <td className="py-3 text-muted">{calcularProximaRevisao(viatura)}</td>
                     <td className="py-3">
                       <div className="d-flex flex-wrap align-items-center gap-1">
@@ -627,6 +583,7 @@ const ViaturasPage: React.FC = () => {
                 </div>
 
                 <div className="modal-body">
+                  {erroApi && <div className="alert alert-danger small" role="alert">{erroApi}</div>}
                   <div className="row g-3">
                     <div className="col-12 col-md-6">
                       <label className="form-label small fw-medium text-muted">Matrícula *</label>
@@ -743,27 +700,6 @@ const ViaturasPage: React.FC = () => {
                         }
                         required
                       />
-                    </div>
-
-                    <div className="col-6 col-md-4">
-                      <label className="form-label small fw-medium text-muted">Equipa Associada</label>
-                      <select
-                        className="form-select"
-                        value={viaturaEmEdicao.equipa_codigo ?? ''}
-                        onChange={(e) =>
-                          setViaturaEmEdicao({
-                            ...viaturaEmEdicao,
-                            equipa_codigo: e.target.value || null,
-                          })
-                        }
-                      >
-                        <option value="">Sem equipa atribuída</option>
-                        {codigosEquipas.map((eq) => (
-                          <option key={eq.codigo} value={eq.codigo}>
-                            {eq.label}
-                          </option>
-                        ))}
-                      </select>
                     </div>
 
                     <div className="col-12 col-md-4">

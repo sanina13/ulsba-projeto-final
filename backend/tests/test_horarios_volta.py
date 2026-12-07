@@ -2,10 +2,11 @@ from datetime import date, datetime, time
 from zoneinfo import ZoneInfo
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.db import get_conn
-from app.main import app
+from app.routers import voltas
 from app.routers.auth import get_current_user
 from app.services.horarios_volta import (
     VisitaAgendaItem,
@@ -208,10 +209,13 @@ def test_totais_volta_coerentes_duracao_e_distancia():
         hora_limite_beja=time(16, 0),
     )
 
-    assert resumo["duracao_prevista_volta_min"] == 330  # 5h30
+    assert resumo["duracao_prevista_volta_min"] == 320  # 5h20: conta desde a saída real (09:40)
     assert resumo["duracao_prevista_visitas_min"] == 80  # 45 + 35
     assert resumo["duracao_real_visitas_min"] == 45
-    assert resumo["tempo_deslocacao_previsto_min"] == 250  # 330 - 80
+    # Sem cálculo real de rota/distância implementado, este campo nunca é
+    # inferido por subtração (ver comentário em calcular_resumo_volta) —
+    # fica sempre None, para o frontend mostrar "Por calcular".
+    assert resumo["tempo_deslocacao_previsto_min"] is None
     assert resumo["atraso_saida_min"] == 10
     assert resumo["distancia_paragens_soma_km"] == 30.5
     assert resumo["compromete_regresso_beja"] is False
@@ -313,8 +317,48 @@ def test_totais_volta_nao_gera_alertas_falsos_quando_visitas_partilham_o_horario
 
     assert resumo["duracao_prevista_volta_min"] == 390  # 6h30
     assert resumo["duracao_prevista_visitas_min"] == 390  # janela única, contada uma vez
-    assert resumo["tempo_deslocacao_previsto_min"] == 0
+    assert resumo["tempo_deslocacao_previsto_min"] is None
     assert resumo["alertas_coerencia"] == []
+
+
+def test_visitas_previstas_excedem_janela_da_volta_gera_alerta():
+    # O resto não ocupado por visitas continua a ser calculado internamente
+    # (não exposto como "deslocação estimada"), só para detetar quando as
+    # visitas previstas, somadas, não cabem na duração prevista da volta.
+    paragens = [
+        {
+            "ordem": 1,
+            "distancia_desde_anterior_km": 5.0,
+            "visitas": [
+                {
+                    "visita_id": 1,
+                    "utente_nome": "Utente A",
+                    "visita_estado": "PLANEADA",
+                    "inicio_previsto": _dt(9, 30),
+                    "fim_previsto": _dt(16, 30),  # 7h, maior do que a janela da volta toda
+                    "inicio_real": None,
+                    "fim_real": None,
+                }
+            ],
+        },
+    ]
+
+    resumo = calcular_resumo_volta(
+        data_volta=DIA,
+        partida_prevista=_dt(9, 30),
+        regresso_previsto=_dt(16, 0),  # 6h30, menor do que a visita sozinha
+        partida_real=None,
+        regresso_real=None,
+        distancia_estimada_km=None,
+        distancia_real_km=None,
+        paragens=paragens,
+        hora_limite_beja=time(16, 0),
+    )
+
+    assert resumo["tempo_deslocacao_previsto_min"] is None
+    assert any(
+        "soma das durações previstas das visitas excede" in a.lower() for a in resumo["alertas_coerencia"]
+    )
 
 
 # ---------------------------------------------------------------------
@@ -419,7 +463,13 @@ class _FakeConn:
             return _FakeCursor([dict(self.volta)] if params[0] == self.volta["id"] else [])
 
         if q.startswith("SELECT V.ID, V.DATA, V.DESIGNACAO"):
-            return _FakeCursor([dict(self.volta)] if params[0] == self.volta["id"] else [])
+            return _FakeCursor([{**self.volta, "pode_registar_horarios": True, "pode_registar_ocorrencias": True}] if params[4] == self.volta["id"] else [])
+
+        if "AS MEMBRO" in q and "AS ESTADO_PERMITE" in q:
+            return _FakeCursor([{"membro": True, "estado_permite": True}])
+
+        if "AS MEMBRO" in q and "SELECT P.ID AS PARAGEM_ID" not in q:
+            return _FakeCursor([{"membro": True}])
 
         if "SELECT VIS.ID AS VISITA_ID, P.ORDEM AS PARAGEM_ORDEM" in q:
             return _FakeCursor(
@@ -438,7 +488,7 @@ class _FakeConn:
             )
 
         if "SELECT P.ID AS PARAGEM_ID, P.ORDEM, P.LOCAL_ID" in q:
-            return _FakeCursor([dict(v) for v in self.visitas])
+            return _FakeCursor([{**v, "pode_registar_horarios": v["visita_estado"] in ("PLANEADA", "EM_CURSO"), "pode_registar_ocorrencias": True} for v in self.visitas])
 
         if q.startswith("UPDATE VISITA SET INICIO_PREVISTO = %S, FIM_PREVISTO = %S"):
             ini_p, fim_p, vid = params
@@ -478,14 +528,17 @@ class _FakeConn:
 
 
 def test_api_atraso_saida_e_visita_intermedia_nao_bloqueia_e_emite_aviso():
+    # Isola o router para testar o comportamento HTTP sem depender de CORS.
+    app = FastAPI()
+    app.include_router(voltas.router, prefix="/api/v1")
     fake_conn = _FakeConn()
     app.dependency_overrides[get_conn] = lambda: fake_conn
     app.dependency_overrides[get_current_user] = lambda: {
         "id": 1,
-        "nome": "Coordenador Teste",
-        "perfil": "COORDENADOR",
+        "nome": "Profissional Teste",
+        "perfil": "PROFISSIONAL_SAUDE",
         "ativo": True,
-        "vista_geral": True,
+        "vista_geral": False,
     }
 
     try:

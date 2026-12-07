@@ -364,6 +364,146 @@ def ajustar_por_atraso_visita(
     )
 
 
+def ajustar_por_retirada_visita(
+    *,
+    visitas: Iterable[VisitaAgendaItem],
+    visita_id: int,
+    poupanca_deslocacao_min: float = 0,
+) -> tuple[list[VisitaAgendaItem], timedelta]:
+    """
+    Retirar uma visita da volta (para ajustar o regresso a Beja) liberta o
+    tempo dessa visita e, se a paragem ficar vazia, a deslocação poupada ao
+    deixar de passar por lá. As visitas seguintes ainda por iniciar avançam
+    esse tempo, mantendo os intervalos entre elas (deslocações).
+
+    Devolve (visitas seguintes com o novo horário, tempo libertado), que é
+    também quanto o regresso previsto avança.
+    """
+    ordenadas = _ordenar_visitas(visitas)
+    indice_alvo = next((i for i, v in enumerate(ordenadas) if v.visita_id == visita_id), None)
+    if indice_alvo is None:
+        raise ValueError("Visita não encontrada nesta volta.")
+    alvo = ordenadas[indice_alvo]
+    ini_alvo = _garantir_tz(alvo.inicio_previsto)
+    fim_alvo = _garantir_tz(alvo.fim_previsto)
+    if ini_alvo is None or fim_alvo is None:
+        raise ValueError("A visita não tem horário previsto.")
+
+    libertado = (fim_alvo - ini_alvo) + timedelta(minutes=max(poupanca_deslocacao_min, 0))
+
+    ajustadas: list[VisitaAgendaItem] = []
+    for v in ordenadas[indice_alvo + 1:]:
+        ini = _garantir_tz(v.inicio_previsto)
+        fim = _garantir_tz(v.fim_previsto)
+        # Visitas já iniciadas/fechadas mantêm o horário (já aconteceram).
+        if v.estado in ESTADOS_VISITA_TERMINAIS or v.inicio_real is not None or v.fim_real is not None:
+            continue
+        if ini is None or fim is None:
+            continue
+        ajustadas.append(
+            VisitaAgendaItem(
+                visita_id=v.visita_id,
+                paragem_ordem=v.paragem_ordem,
+                estado=v.estado,
+                inicio_previsto=ini - libertado,
+                fim_previsto=fim - libertado,
+            )
+        )
+    return ajustadas, libertado
+
+
+def replanear_com_deslocacoes(
+    *,
+    partida: datetime,
+    paragens: list[list[VisitaAgendaItem]],
+    tempos_viagem_min: list[int],
+    duracao_padrao_min: int = 30,
+) -> tuple[list[VisitaAgendaItem], datetime]:
+    """
+    Refaz o horário previsto das visitas ainda por iniciar a partir da rota
+    atual (Base -> paragens -> Base), por exemplo depois de retirar uma
+    visita. `partida` é a saída real, se já houver, ou a prevista.
+
+    As visitas já iniciadas ou fechadas mantêm o horário (já aconteceram) e
+    o relógio continua a partir do fim delas; as restantes encadeiam-se com
+    a deslocação de cada troço e mantêm a sua duração prevista.
+
+    Devolve (visitas por iniciar com o novo horário, regresso previsto).
+    """
+    if len(tempos_viagem_min) != len(paragens) + 1:
+        raise ValueError("tempos_viagem_min tem de ter um valor por troço (nº de paragens + 1).")
+
+    ajustadas: list[VisitaAgendaItem] = []
+    instante = _garantir_tz(partida)
+    for indice, visitas in enumerate(paragens):
+        instante += timedelta(minutes=max(tempos_viagem_min[indice], 0))
+        for v in visitas:
+            ini = _garantir_tz(v.inicio_previsto)
+            fim = _garantir_tz(v.fim_previsto)
+            duracao = fim - ini if ini is not None and fim is not None else timedelta(minutes=duracao_padrao_min)
+            if v.estado in ("CANCELADA", "PENDENTE"):
+                continue  # não acontece: não ocupa tempo
+            if v.estado == "CONCLUIDA" or v.inicio_real is not None or v.fim_real is not None:
+                fim_real = _garantir_tz(v.fim_real)
+                ini_real = _garantir_tz(v.inicio_real)
+                instante = fim_real or (ini_real + duracao if ini_real else fim) or instante
+                continue
+            ajustadas.append(
+                VisitaAgendaItem(
+                    visita_id=v.visita_id,
+                    paragem_ordem=v.paragem_ordem,
+                    estado=v.estado,
+                    inicio_previsto=instante,
+                    fim_previsto=instante + duracao,
+                )
+            )
+            instante += duracao
+    regresso = instante + timedelta(minutes=max(tempos_viagem_min[-1], 0))
+    return ajustadas, regresso
+
+
+def planear_horarios_volta(
+    *,
+    partida: datetime,
+    visitas_por_paragem: list[int],
+    duracao_visita_min: int,
+    tempos_viagem_min: Optional[list[int]] = None,
+) -> tuple[list[list[tuple[datetime, datetime]]], datetime]:
+    """
+    Gera o horário previsto de uma volta nova: Base -> paragem 1 -> ... ->
+    paragem N -> Base. As visitas da mesma paragem (mesmo local) seguem-se
+    sem deslocação entre elas.
+
+    `tempos_viagem_min` tem um valor por troço (N+1: Base->P1, P1->P2, ...,
+    PN->Base). Se for None (rota por estrada indisponível), não se soma
+    deslocação — comportamento anterior, as visitas ficam encadeadas.
+
+    Devolve (horários [(início, fim)] por paragem, regresso previsto).
+    """
+    numero_paragens = len(visitas_por_paragem)
+    if tempos_viagem_min is not None and len(tempos_viagem_min) != numero_paragens + 1:
+        raise ValueError("tempos_viagem_min tem de ter um valor por troço (nº de paragens + 1).")
+
+    def viagem(indice: int) -> timedelta:
+        if tempos_viagem_min is None:
+            return timedelta(0)
+        return timedelta(minutes=max(tempos_viagem_min[indice], 0))
+
+    horarios: list[list[tuple[datetime, datetime]]] = []
+    instante = partida
+    for indice, numero_visitas in enumerate(visitas_por_paragem):
+        instante += viagem(indice)  # deslocação até esta paragem
+        janelas = []
+        for _ in range(numero_visitas):
+            fim = instante + timedelta(minutes=duracao_visita_min)
+            janelas.append((instante, fim))
+            instante = fim
+        horarios.append(janelas)
+
+    regresso = instante + viagem(numero_paragens)  # última paragem -> Base
+    return horarios, regresso
+
+
 def calcular_resumo_volta(
     *,
     data_volta: date,
@@ -375,6 +515,7 @@ def calcular_resumo_volta(
     distancia_real_km: Any,
     paragens: list[dict[str, Any]],
     hora_limite_beja: time = HORA_LIMITE_BEJA_PADRAO,
+    tempo_deslocacao_estimado_min: Any = None,
 ) -> dict[str, Any]:
     """
     Calcula os totais da volta (durações e distâncias) e verifica coerência
@@ -396,7 +537,10 @@ def calcular_resumo_volta(
         if r_prev <= p_prev:
             alertas.append("O regresso previsto deve ser posterior à partida prevista.")
         else:
-            duracao_prevista_volta_min = _minutos_entre(p_prev, r_prev)
+            # Depois de sair, conta desde a saída real: um atraso na saída
+            # empurra o regresso previsto, mas não torna a volta mais longa.
+            inicio = p_real if p_real is not None and p_real < r_prev else p_prev
+            duracao_prevista_volta_min = _minutos_entre(inicio, r_prev)
 
     duracao_real_volta_min: Optional[int] = None
     if p_real is not None and r_real is not None:
@@ -494,14 +638,12 @@ def calcular_resumo_volta(
                 f"Horário sobreposto ou invertido entre {anterior['nome']} e {seguinte['nome']}."
             )
 
-    # Tempo de deslocação previsto = duração total da volta menos o tempo
-    # ocupado em visitas — o que sobra é assumido como estrada/deslocações
-    # entre paragens. Se sair negativo, as visitas (previstas) não cabem
-    # dentro da janela da volta, o que é um erro de preenchimento.
-    tempo_deslocacao_previsto_min: Optional[int] = None
+    # Coerência: as visitas previstas cabem na janela da volta? A
+    # deslocação estimada vem da rota por estrada guardada no planeamento
+    # (tempo_deslocacao_estimado_min), não deste resto.
     if duracao_prevista_volta_min is not None:
-        tempo_deslocacao_previsto_min = duracao_prevista_volta_min - duracao_prevista_visitas_min
-        if tempo_deslocacao_previsto_min < 0:
+        resto_nao_ocupado_min = duracao_prevista_volta_min - duracao_prevista_visitas_min
+        if resto_nao_ocupado_min < 0:
             alertas.append(
                 "A soma das durações previstas das visitas excede a duração total prevista da volta."
             )
@@ -546,7 +688,11 @@ def calcular_resumo_volta(
         "duracao_real_volta_min": duracao_real_volta_min,
         "duracao_prevista_visitas_min": duracao_prevista_visitas_min,
         "duracao_real_visitas_min": duracao_real_visitas_acum if tem_visita_real else None,
-        "tempo_deslocacao_previsto_min": tempo_deslocacao_previsto_min,
+        # Tempo de deslocação por estrada guardado no planeamento (ver
+        # voltas.criar()), não derivado do resto da janela (ver comentário
+        # acima). None (voltas antigas ou ORS indisponível na criação) faz o
+        # frontend mostrar "Por calcular".
+        "tempo_deslocacao_previsto_min": _para_float(tempo_deslocacao_estimado_min),
         "atraso_saida_min": atraso_saida_min,
         "distancia_paragens_soma_km": distancia_paragens_soma_km,
         "hora_limite_regresso_beja": hora_limite_beja.strftime("%H:%M"),

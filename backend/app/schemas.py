@@ -5,7 +5,7 @@ from datetime import date, datetime
 from typing import Literal, Optional
 
 from fastapi import HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 # Limites aproximados de Portugal continental (WGS84 / SRID 4326)
 PT_CONT_LAT_MIN = 36.95
@@ -170,8 +170,11 @@ class EquipaCriarEditar(BaseModel):
 
 
 # Profissional listado no contexto de uma equipa, incluindo se está ativo.
+# `contacto_telefonico` vem incluído para poder pré-preencher o formulário de
+# edição sem perder o valor já guardado.
 class ProfissionalEquipaResumo(MembroEquipa):
     ativo: bool
+    contacto_telefonico: Optional[str] = None
 
 
 # Função clínica de referência (médico, enfermeiro, …), para preencher o
@@ -181,11 +184,39 @@ class FuncaoProfissionalResumo(BaseModel):
     designacao: str
 
 
-# Corpo para criar um novo profissional de raiz.
-class ProfissionalCriar(BaseModel):
+# Corpo para criar uma nova função clínica — a equipa não se limita a
+# médicos/enfermeiros (psicólogos, fisioterapeutas, …), por isso a lista de
+# funções tem de poder crescer a partir da aplicação.
+class FuncaoProfissionalCriar(BaseModel):
+    designacao: str = Field(min_length=1, max_length=80)
+
+    # min_length=1 por si só aceita uma string só de espaços; sem isto, uma
+    # função ficava gravada com designação em branco.
+    @field_validator("designacao")
+    @classmethod
+    def _designacao_nao_pode_ser_em_branco(cls, valor: str) -> str:
+        valor = valor.strip()
+        if not valor:
+            raise ValueError("A designação da função não pode estar em branco.")
+        return valor
+
+
+# Corpo para criar ou editar um profissional (mesma forma nos dois casos,
+# tal como EquipaCriarEditar).
+class ProfissionalCriarEditar(BaseModel):
     nome: str = Field(min_length=1, max_length=120)
     funcao_id: int
     contacto_telefonico: Optional[str] = Field(default=None, max_length=20)
+
+    # min_length=1 por si só aceita um nome só de espaços; sem isto, um
+    # profissional ficava gravado com o nome em branco.
+    @field_validator("nome")
+    @classmethod
+    def _nome_nao_pode_ser_em_branco(cls, valor: str) -> str:
+        valor = valor.strip()
+        if not valor:
+            raise ValueError("O nome do profissional não pode estar em branco.")
+        return valor
 
 
 # Viaturas
@@ -195,27 +226,50 @@ class ViaturaResumo(BaseModel):
     matricula: str
     designacao: Optional[str]
     tipo_motorizacao: str
+    capacidade_deposito: Optional[float] = None
+    unidade_deposito: Optional[Literal["LITROS", "KWH"]] = None
     lugares: int
     autonomia: Optional[float]
     unidade_autonomia: Optional[str]
     estado: str
     data_ultima_revisao: Optional[date]
     periodicidade_revisao_meses: Optional[int]
-    equipa_codigo: Optional[str]
 
 
 # Corpo para criar/editar uma viatura.
 class ViaturaCriarEditar(BaseModel):
+    # Evita aceitar silenciosamente a antiga equipa_codigo nos pedidos.
+    model_config = ConfigDict(extra="forbid")
+
     matricula: str
     designacao: Optional[str] = None
     tipo_motorizacao: str
+    capacidade_deposito: Optional[float] = None
+    unidade_deposito: Optional[Literal["LITROS", "KWH"]] = None
     lugares: int
     autonomia: Optional[float] = None
-    unidade_autonomia: Optional[str] = "KM"
+    unidade_autonomia: Optional[str] = None
     estado: str = "OPERACIONAL"
     data_ultima_revisao: Optional[date] = None
     periodicidade_revisao_meses: Optional[int] = None
-    equipa_codigo: Optional[str] = None
+
+    @model_validator(mode="after")
+    def validar_autonomia(self):
+        if self.autonomia is None and self.unidade_autonomia is not None:
+            raise ValueError("unidade_autonomia só pode ser indicada quando autonomia é fornecida.")
+        if self.autonomia is not None and self.unidade_autonomia is None:
+            self.unidade_autonomia = "KM"
+        return self
+
+    @model_validator(mode="after")
+    def validar_deposito(self):
+        if self.capacidade_deposito is None and self.unidade_deposito is not None:
+            raise ValueError("unidade_deposito só pode ser indicada quando a capacidade é fornecida.")
+        if self.capacidade_deposito is not None and self.unidade_deposito is None:
+            raise ValueError("A unidade do depósito/bateria é obrigatória quando a capacidade é fornecida.")
+        if self.capacidade_deposito is not None and self.capacidade_deposito <= 0:
+            raise ValueError("A capacidade do depósito/bateria deve ser positiva.")
+        return self
 
 
 # Resposta de um período em que uma viatura fica indisponível (manutenção
@@ -289,6 +343,8 @@ class VisitaAgendaResumo(BaseModel):
     viatura_matricula: Optional[str]
     local_nome: Optional[str]
     local_morada: Optional[str]
+    pode_registar_ocorrencias: bool = False
+    pode_registar_horarios: bool = False
 
 
 # VoltaCriar

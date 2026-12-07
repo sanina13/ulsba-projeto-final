@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { getUtentes, updateUtente } from '../services/utenteService'
+import { getUtentes } from '../services/utenteService'
 import type { Utente } from '../types/utente'
 import { getNivelPrioridade, getNivelComplexidade } from '@/config/niveis';
 import VerUtenteModal from '../components/VerUtenteModal';
@@ -33,20 +33,31 @@ const UtentesPage: React.FC = () => {
   // comAtrasoMinimo garante um tempo mínimo no ecrã de carregamento, para não
   // "piscar" quando a resposta do servidor é demasiado rápida.
   useEffect(() => {
-    comAtrasoMinimo(getUtentes()).then(setUtentes).finally(() => setCarregando(false));
+    comAtrasoMinimo(getUtentes())
+      .then(setUtentes)
+      .catch(() => setUtentes([]))
+      .finally(() => setCarregando(false));
   }, []);
 
   // Função auxiliar para renderizar a cor certa da prioridade
   const getBadgePrioridade = (prioridade: string) => {
     const nivel = getNivelPrioridade(prioridade);
-    const { corDot, corTexto, label } = nivel ?? { corDot: '#6c757d', corTexto: '#fff', label: prioridade };
+    if (!nivel) {
+      if (!prioridade.trim()) {
+        return <span className="badge bg-secondary bg-opacity-10 text-secondary px-2 py-1">—</span>;
+      }
+      return (
+        <span className='badge fw-normal px-2 py-1' style={{ backgroundColor: '#6c757d', color: '#fff' }}>
+          {prioridade}
+        </span>
+      );
+    }
 
     return (
-      <span className='badge fw-normal px-2 py-1' style={{ backgroundColor: corDot, color: corTexto }}>
-        {label}
+      <span className='badge fw-normal px-2 py-1' style={{ backgroundColor: nivel.corDot, color: nivel.corTexto }}>
+        {nivel.label}
       </span>
     );
-
   };
 
   // Função auxiliar para renderizar o estado com o estilo do mockup
@@ -112,11 +123,9 @@ const UtentesPage: React.FC = () => {
   // Guarda as alterações feitas no modal de edição: persiste no backend e
   // substitui o utente na lista local pela versão atualizada devolvida pela
   // API (evita um novo GET à lista completa só para refletir esta alteração).
-  const guardarEdicao = async (utenteAtualizado: Utente) => {
-    const resultado = await updateUtente(utenteAtualizado);
-
-    setUtentes(utentes.map(u => u.id === resultado.id ? resultado : u));
-    setUtenteEmFoco(resultado);
+  const guardarEdicao = (utenteAtualizado: Utente) => {
+    setUtentes((prev) => prev.map(u => u.id === utenteAtualizado.id ? utenteAtualizado : u));
+    setUtenteEmFoco(utenteAtualizado);
     setModalEditarAberto(false);
   };
 
@@ -158,7 +167,10 @@ const UtentesPage: React.FC = () => {
               className="form-control bg-light border-start-0"
               placeholder="Pesquisar por nome ou número..."
               value={termoPesquisa}
-              onChange={(e) => setTermoPesquisa(e.target.value)}
+              onChange={(e) => {
+                setTermoPesquisa(e.target.value);
+                setPaginaAtual(1);
+              }}
             />
           </div>
 
@@ -170,7 +182,14 @@ const UtentesPage: React.FC = () => {
         </div>
 
         {filtrosAbertos && (
-          <FiltrosUtentesPainel utentes={utentes} filtros={filtros} onChange={setFiltros} />
+          <FiltrosUtentesPainel
+            utentes={utentes}
+            filtros={filtros}
+            onChange={(novosFiltros) => {
+              setFiltros(novosFiltros);
+              setPaginaAtual(1);
+            }}
+          />
         )}
 
         {/* Lista em cartões — só em mobile (<md), cabe sempre sem scroll horizontal */}
@@ -241,8 +260,8 @@ const UtentesPage: React.FC = () => {
                       {utente.nome}
                     </div>
                   </td>
-                  <td className="py-3 text-muted">{utente.equipaResponsavel}</td>
-                  <td className="py-3 text-muted">{utente.telefone}</td>
+                  <td className="py-3 text-muted">{utente.equipaResponsavel || '—'}</td>
+                  <td className="py-3 text-muted">{utente.telefone || '—'}</td>
                   <td className="py-3 text-muted">{formatarData(utente.ultimaVisita)}</td>
                   <td className="py-3">{getBadgePrioridade(utente.prioridade)}</td>
                   <td className="py-3">{getBadgeComplexidade(utente.complexidade)}</td>

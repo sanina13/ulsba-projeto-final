@@ -21,6 +21,9 @@ export interface Volta {
   regressoPrevisto: string | null;
   partidaReal?: string | null;
   regressoReal?: string | null;
+  podeRegistarHorarios?: boolean;
+  podeRegistarOcorrencias?: boolean;
+  podeConcluir?: boolean;
 }
 
 // Filtros para listar voltas (ver getVoltas); dataInicio/dataFim são obrigatórios.
@@ -44,6 +47,8 @@ export interface VisitaAgenda {
   utenteNome: string;
   utenteNumero: string;
   visitaEstado: EstadoVisita;
+  podeRegistarOcorrencias?: boolean;
+  podeRegistarHorarios?: boolean;
   inicioPrevisto: string | null;
   fimPrevisto: string | null;
   inicioReal: string | null;
@@ -79,6 +84,8 @@ export interface VisitaDetalhe {
   utenteId: number;
   utenteNome: string;
   visitaEstado: string;
+  podeRegistarOcorrencias?: boolean;
+  podeRegistarHorarios?: boolean;
   inicioPrevisto: string | null;
   fimPrevisto: string | null;
   duracaoEstimadaMin?: number | null;
@@ -87,6 +94,10 @@ export interface VisitaDetalhe {
   duracaoRealMin?: number | null;
   urgenciaDesignacao: string | null;
   urgenciaCor: string | null;
+  // Ordem clínica do nível de urgência (1 = mais urgente).
+  urgenciaOrdem?: number | null;
+  // Fim da última visita concluída ao utente; null = sem visitas.
+  ultimaVisita?: string | null;
 }
 
 // Paragem (local físico) do percurso de uma volta; pode ter mais do que uma visita

@@ -1,8 +1,6 @@
 import { useState, useEffect } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import type { Ocorrencia } from '../types/ocorrencia';
 import type { VoltaDetalhe, VisitaDetalhe } from '../types/volta';
-import { getOcorrencias } from '../services/ocorrenciaService';
 import {
   getVoltaDetalhe,
   registarHorariosReaisVisita,
@@ -16,6 +14,8 @@ import { LABEL_ESTADO_VISITA, COR_ESTADO_VISITA } from '../config/estadoVisita';
 import EcraCarregamento from '../components/EcraCarregamento';
 import MapaPercursoVolta from '../components/MapaPercursoVolta';
 import ModalConfirmacao from '../components/ModalConfirmacao';
+import ModalAjustarRegresso from '../components/ModalAjustarRegresso';
+import OcorrenciasVisita from '../components/OcorrenciasVisita';
 import { formatarHora } from '../utils/formatarHora';
 
 // Uma visita da volta "achatada" (deixa de estar agrupada por paragem) e
@@ -70,9 +70,8 @@ const VoltaDetalhePage = () => {
   const { id } = useParams();
   const navigate = useNavigate();
   const [volta, setVolta] = useState<VoltaDetalhe | null>(null);
-  const [ocorrenciasGerais, setOcorrenciasGerais] = useState<Ocorrencia[]>([]);
-  const [ocorrenciasPorVisita, setOcorrenciasPorVisita] = useState<Record<number, Ocorrencia[]>>({});
   const [carregando, setCarregando] = useState(true);
+  const [erroCarregarVolta, setErroCarregarVolta] = useState<string | null>(null);
   const [visitaSelecionadaId, setVisitaSelecionadaId] = useState<number | null>(null);
 
   // Inputs de horários reais da volta
@@ -94,47 +93,38 @@ const VoltaDetalhePage = () => {
   const [motivoCancelamento, setMotivoCancelamento] = useState('');
   const [aCancelarVisita, setACancelarVisita] = useState(false);
 
+  // Modal para retirar visitas quando o regresso a Beja fica comprometido.
+  const [ajustarRegressoAberto, setAjustarRegressoAberto] = useState(false);
+
   // Carrega o detalhe completo da volta pelo id da rota. Ao chegar, inicializa
   // os inputs de horário real da volta a partir dos valores já guardados e
   // seleciona por omissão a primeira visita da primeira paragem.
   useEffect(() => {
+    let cancelado = false;
     getVoltaDetalhe(Number(id))
       .then((dados) => {
+        if (cancelado) return;
+        setErroCarregarVolta(null);
         setVolta(dados);
         setPartidaRealHora(extrairHoraInput(dados.partidaReal));
         setRegressoRealHora(extrairHoraInput(dados.regressoReal));
         const primeira = dados.paragens[0]?.visitas[0];
         setVisitaSelecionadaId(primeira ? primeira.visitaId : null);
       })
-      .catch((erro) => console.error('Falha ao carregar volta', erro))
-      .finally(() => setCarregando(false));
-  }, [id]);
-
-  // Depois de ter a volta carregada (ou sempre que ela é substituída, p.ex.
-  // depois de confirmar/concluir/registar horários), vai buscar tanto as
-  // ocorrências gerais da volta como as ocorrências de cada visita
-  // individualmente, agrupando-as num mapa por visitaId para acesso rápido.
-  useEffect(() => {
-    if (!volta) return;
-
-    const idsDasVisitas = volta.paragens.flatMap((paragem) =>
-      paragem.visitas.map((visita) => visita.visitaId),
-    );
-
-    getOcorrencias({ voltaId: volta.id })
-      .then(setOcorrenciasGerais)
-      .catch((erro) => console.error('Falha ao carregar ocorrências da volta:', erro));
-
-    Promise.all(idsDasVisitas.map((visitaId) => getOcorrencias({ visitaId })))
-      .then((resultados) => {
-        const mapa: Record<number, Ocorrencia[]> = {};
-        idsDasVisitas.forEach((visitaId, indice) => {
-          mapa[visitaId] = resultados[indice];
-        });
-        setOcorrenciasPorVisita(mapa);
+      .catch((erro) => {
+        if (cancelado) return;
+        console.error('Falha ao carregar volta', erro);
+        setErroCarregarVolta(
+          erro instanceof Error ? erro.message : 'Não foi possível carregar a volta.',
+        );
       })
-      .catch((erro) => console.error('Falha ao carregar ocorrências das visitas:', erro));
-  }, [volta]);
+      .finally(() => {
+        if (!cancelado) setCarregando(false);
+      });
+    return () => {
+      cancelado = true;
+    };
+  }, [id]);
 
   // "Achata" a estrutura paragens → visitas numa lista única de visitas, cada
   // uma já com a informação da sua paragem anexada — mais simples de percorrer
@@ -177,7 +167,7 @@ const VoltaDetalhePage = () => {
   // real é mais tarde do que a prevista (ver mensagem de sucesso abaixo).
   const handleGuardarHorariosVolta = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!volta) return;
+    if (!volta?.podeRegistarHorarios) return;
     setMensagemErro(null);
     setMensagemSucesso(null);
 
@@ -216,7 +206,7 @@ const VoltaDetalhePage = () => {
   // resposta do backend, não só a visita alterada.
   const handleGuardarHorariosVisita = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!volta || !visitaSelecionada) return;
+    if (!volta || !visitaSelecionada?.podeRegistarHorarios) return;
     setMensagemErro(null);
     setMensagemSucesso(null);
 
@@ -264,10 +254,8 @@ const VoltaDetalhePage = () => {
   };
 
   // Marca a volta como CONCLUIDA (fim do ciclo de vida, a par de CANCELADA).
-  // O backend confirma a volta automaticamente se ainda estiver em RASCUNHO,
-  // e fecha com o horário previsto qualquer visita que ainda não tenha sido
-  // registada manualmente nem cancelada — ver o texto do botão "Marcar como
-  // feita" no JSX, que explicita este comportamento ao utilizador.
+  // O backend só permite concluir depois de registar as visitas realizadas
+  // ou cancelar as não realizadas. Não inventa horários reais.
   const handleConcluirVolta = async () => {
     if (!volta) return;
     setMensagemErro(null);
@@ -311,6 +299,14 @@ const VoltaDetalhePage = () => {
     return <EcraCarregamento mensagem="A carregar volta..." />;
   }
 
+  if (erroCarregarVolta) {
+    return (
+      <div className="alert alert-danger m-3">
+        Não foi possível carregar a volta: {erroCarregarVolta}
+      </div>
+    );
+  }
+
   if (!volta) {
     return <div>Volta não encontrada.</div>;
   }
@@ -351,12 +347,7 @@ const VoltaDetalhePage = () => {
             </div>
 
             <div className="d-flex align-items-center gap-2 flex-shrink-0">
-              {/* Ciclo de vida da volta: RASCUNHO → CONFIRMADA → CONCLUIDA
-                  (ou CANCELADA). O botão "Confirmar volta" só aparece em
-                  RASCUNHO; o botão "Marcar como feita" aparece em qualquer
-                  estado que não seja já final (CONCLUIDA/CANCELADA) e também
-                  serve para confirmar a volta automaticamente se ainda não
-                  tiver sido confirmada (ver texto do title). */}
+              {/* Confirmar é planeamento; concluir não cria horários reais. */}
               {volta.estado === 'RASCUNHO' && (
                 <button
                   className="btn btn-sm btn-primary d-print-none"
@@ -367,12 +358,12 @@ const VoltaDetalhePage = () => {
                   <span className="d-none d-sm-inline"> {aAtualizarEstado ? 'A confirmar...' : 'Confirmar volta'}</span>
                 </button>
               )}
-              {volta.estado !== 'CONCLUIDA' && volta.estado !== 'CANCELADA' && (
+              {volta.podeConcluir && (
                 <button
                   className="btn btn-sm btn-success d-print-none"
                   onClick={handleConcluirVolta}
                   disabled={aAtualizarEstado}
-                  title="Confirma a volta se necessário e conclui, com o horário previsto, qualquer visita ainda em falta"
+                  title="Conclui a volta apenas depois de registar os horários reais das visitas ou cancelar as não realizadas"
                 >
                   <i className="bi bi-flag-fill"></i>
                   <span className="d-none d-sm-inline"> {aAtualizarEstado ? 'A concluir...' : 'Marcar como feita'}</span>
@@ -401,9 +392,19 @@ const VoltaDetalhePage = () => {
           {resumo?.comprometeRegressoBeja && resumo.avisoRegressoBeja && (
             <div className="alert alert-warning d-flex align-items-center gap-2 py-2 px-3 small mb-3" role="alert">
               <i className="bi bi-exclamation-triangle-fill fs-6 flex-shrink-0"></i>
-              <div>
+              <div className="flex-grow-1">
                 <strong>Regresso a Beja comprometido:</strong> {resumo.avisoRegressoBeja}
               </div>
+              {['RASCUNHO', 'CONFIRMADA', 'EM_CURSO'].includes(volta.estado) && (
+                <button
+                  type="button"
+                  className="btn btn-warning btn-sm flex-shrink-0 d-print-none"
+                  onClick={() => setAjustarRegressoAberto(true)}
+                >
+                  <i className="bi bi-sliders me-1"></i>
+                  Ajustar visitas
+                </button>
+              )}
             </div>
           )}
 
@@ -476,7 +477,14 @@ const VoltaDetalhePage = () => {
               <DetalheItem
                 icon="bi-geo-alt"
                 label="Deslocação estimada"
-                valor={formatarDuracao(resumo?.tempoDeslocacaoPrevistoMin)}
+                // Tempo por estrada (OpenRouteService) guardado ao criar a
+                // volta; "Por calcular" se o ORS estava indisponível na
+                // criação (preencher com scripts/recalcular_deslocacoes.py).
+                valor={
+                  resumo?.tempoDeslocacaoPrevistoMin != null
+                    ? formatarDuracao(resumo.tempoDeslocacaoPrevistoMin)
+                    : 'Por calcular'
+                }
               />
             </div>
             <div className="col-6 col-md-3">
@@ -492,7 +500,7 @@ const VoltaDetalhePage = () => {
               enquanto a volta ainda não está fechada; depois de concluída ou
               cancelada, os horários reais ficam decididos e mostram-se só como
               leitura mais acima. */}
-          {volta.estado !== 'CONCLUIDA' && volta.estado !== 'CANCELADA' && (
+          {volta.podeRegistarHorarios && (
             <form onSubmit={handleGuardarHorariosVolta} className="bg-light rounded-3 p-2 px-3 mt-3 d-print-none">
               <div className="row g-2 align-items-end">
                 <div className="col-12 col-md-4">
@@ -523,7 +531,17 @@ const VoltaDetalhePage = () => {
                   />
                 </div>
                 <div className="col-12 col-md-2">
-                  <button type="submit" className="btn btn-success btn-sm w-100" disabled={aGuardarVolta}>
+                  <button
+                    type="submit"
+                    className="btn btn-success btn-sm w-100"
+                    // Também desativado enquanto a gravação da visita está em
+                    // curso: as duas chamadas substituem a volta inteira no
+                    // estado a partir da sua própria resposta — submeter as
+                    // duas ao mesmo tempo deixava o resultado dependente de
+                    // qual resposta chegasse por último, podendo perder a
+                    // outra alteração.
+                    disabled={aGuardarVolta || aGuardarVisita}
+                  >
                     {aGuardarVolta ? 'A guardar...' : 'Atualizar'}
                   </button>
                 </div>
@@ -624,16 +642,8 @@ const VoltaDetalhePage = () => {
                     </tbody>
                   </table>
 
-                  {/* Registo real da visita (propaga atraso para visitas seguintes) — opcional:
-                      "Marcar como feita" na volta já fecha sozinha qualquer visita em falta
-                      com o horário previsto; isto só é preciso para quem queira registar um
-                      horário real diferente. Some assim que a volta ou a própria visita já
-                      estiverem fechadas — nessa altura os horários reais já estão decididos e
-                      só fazem sentido como leitura (tabela Previsto/Real acima). */}
-                  {volta.estado !== 'CONCLUIDA' &&
-                    volta.estado !== 'CANCELADA' &&
-                    visitaSelecionada.visitaEstado !== 'CONCLUIDA' &&
-                    visitaSelecionada.visitaEstado !== 'CANCELADA' && (
+                  {/* A autorização é calculada e validada pelo backend. */}
+                  {visitaSelecionada.podeRegistarHorarios && (
                       <form onSubmit={handleGuardarHorariosVisita} className="bg-light rounded-3 p-2 mb-3 d-print-none">
                         <div className="row g-2 align-items-end">
                           <div className="col-6">
@@ -655,7 +665,11 @@ const VoltaDetalhePage = () => {
                             />
                           </div>
                           <div className="col-12">
-                            <button type="submit" className="btn btn-outline-success btn-sm w-100" disabled={aGuardarVisita}>
+                            <button
+                              type="submit"
+                              className="btn btn-outline-success btn-sm w-100"
+                              disabled={aGuardarVisita || aGuardarVolta}
+                            >
                               <i className="bi bi-check2-circle me-1"></i>
                               {aGuardarVisita ? 'A atualizar...' : 'Guardar horários reais da visita'}
                             </button>
@@ -682,21 +696,7 @@ const VoltaDetalhePage = () => {
                       </button>
                     )}
 
-                  <h6 className="fw-bold small text-uppercase text-muted mb-2">
-                    <i className="bi bi-chat-left-text me-1"></i> Ocorrências da visita
-                  </h6>
-                  {(ocorrenciasPorVisita[visitaSelecionada.visitaId] ?? []).length === 0 ? (
-                    <p className="text-muted small">Sem ocorrências registadas.</p>
-                  ) : (
-                    (ocorrenciasPorVisita[visitaSelecionada.visitaId] ?? []).map((ocorrencia) => (
-                      <div key={ocorrencia.id} className="ulsba-nota mb-2">
-                        <p className="small mb-1">{ocorrencia.texto}</p>
-                        <p className="text-muted mb-0" style={{ fontSize: '0.7rem' }}>
-                          {ocorrencia.tipoDesignacao} · {ocorrencia.autorNome}
-                        </p>
-                      </div>
-                    ))
-                  )}
+                  <OcorrenciasVisita key={visitaSelecionada.visitaId} alvo={{ visitaId: visitaSelecionada.visitaId }} podeRegistar={visitaSelecionada.podeRegistarOcorrencias === true} />
                 </div>
               )}
             </div>
@@ -729,27 +729,16 @@ const VoltaDetalhePage = () => {
           </div>
 
           {/* Ocorrências gerais da volta (não associadas a uma visita em
-              concreto) — largura toda, por baixo das 3 colunas */}
+              concreto, ex.: avaria da viatura) — largura toda, por baixo das
+              3 colunas. Lista e formulário vêm do mesmo componente das visitas. */}
           <hr className="my-3" />
-          <h6 className="fw-bold small text-uppercase text-muted mb-2">
-            <i className="bi bi-exclamation-circle me-1"></i> Ocorrências gerais da volta
-          </h6>
-          {ocorrenciasGerais.length === 0 ? (
-            <p className="text-muted small mb-0">Sem ocorrências registadas.</p>
-          ) : (
-            <div className="row g-2">
-              {ocorrenciasGerais.map((ocorrencia) => (
-                <div key={ocorrencia.id} className="col-12 col-md-6">
-                  <div className="ulsba-nota h-100">
-                    <p className="small mb-1">{ocorrencia.texto}</p>
-                    <p className="text-muted mb-0" style={{ fontSize: '0.7rem' }}>
-                      {ocorrencia.tipoDesignacao} · {ocorrencia.autorNome}
-                    </p>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
+          <OcorrenciasVisita
+            key={`volta-${volta.id}`}
+            alvo={{ voltaId: volta.id }}
+            podeRegistar={volta.podeRegistarOcorrencias === true}
+            titulo="Ocorrências gerais da volta"
+            icone="bi-exclamation-circle"
+          />
         </div>
 
         {/* Rodapé */}
@@ -792,6 +781,20 @@ const VoltaDetalhePage = () => {
           onChange={(e) => setMotivoCancelamento(e.target.value)}
         />
       </ModalConfirmacao>
+
+      <ModalAjustarRegresso
+        aberto={ajustarRegressoAberto}
+        volta={volta}
+        onFechar={() => setAjustarRegressoAberto(false)}
+        onAtualizada={(atualizada, utenteNome) => {
+          setVolta(atualizada);
+          setMensagemErro(null);
+          setMensagemSucesso(`Visita de ${utenteNome} retirada da volta; fica pendente para agendar.`);
+          if (visitaSelecionadaId !== null && !atualizada.paragens.some((p) => p.visitas.some((v) => v.visitaId === visitaSelecionadaId))) {
+            setVisitaSelecionadaId(null);
+          }
+        }}
+      />
     </div>
   );
 };
