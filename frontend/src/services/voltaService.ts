@@ -8,6 +8,7 @@ import type {
   VisitaAgenda,
   FiltrosVisitasAgenda,
   ResumoVolta,
+  PrevisaoHorariosVolta,
 } from '../types/volta';
 import { apiFetch } from './apiClient';
 
@@ -85,6 +86,7 @@ interface VisitaDetalheDTO {
   duracao_estimada_min?: number | null;
   inicio_real: string | null;
   fim_real: string | null;
+  inicio_real_minimo?: string | null;
   duracao_real_min?: number | null;
   urgencia_designacao: string | null;
   urgencia_cor: string | null;
@@ -110,6 +112,8 @@ interface VoltaDetalheDTO extends VoltaDTO {
   distancia_estimada_km: number | null;
   distancia_real_km: number | null;
   paragens: ParagemDetalheDTO[];
+  percurso?: [number, number][] | null;
+  regresso_real_minimo?: string | null;
   resumo?: ResumoVoltaDTO;
 }
 
@@ -161,6 +165,8 @@ function mapearVoltaDetalhe(dto: VoltaDetalheDTO): VoltaDetalhe {
     ...mapearVolta(dto),
     distanciaEstimadaKm: dto.distancia_estimada_km,
     distanciaRealKm: dto.distancia_real_km,
+    percurso: dto.percurso ?? null,
+    regressoRealMinimo: dto.regresso_real_minimo ?? null,
     paragens: dto.paragens.map((p) => ({
       ordem: p.ordem,
       localNome: p.local_nome,
@@ -180,6 +186,7 @@ function mapearVoltaDetalhe(dto: VoltaDetalheDTO): VoltaDetalhe {
         duracaoEstimadaMin: v.duracao_estimada_min ?? null,
         inicioReal: v.inicio_real,
         fimReal: v.fim_real,
+        inicioRealMinimo: v.inicio_real_minimo ?? null,
         duracaoRealMin: v.duracao_real_min ?? null,
         urgenciaDesignacao: v.urgencia_designacao,
         urgenciaCor: v.urgencia_cor,
@@ -284,8 +291,62 @@ export async function criarVolta(dados: VoltaCriar): Promise<{ id: number }> {
       equipa_id: dados.equipaId,
       viatura_id: dados.viaturaId,
       utente_ids: dados.utenteIds,
+      hora_partida: dados.horaPartida,
+      // undefined é omitido pelo JSON.stringify: sem horários, o backend
+      // gera-os a partir da hora de partida.
+      horarios_visitas: dados.horariosVisitas?.map((horario) => ({
+        utente_id: horario.utenteId,
+        inicio: horario.inicio,
+        fim: horario.fim,
+      })),
     }),
   });
+}
+
+interface VoltaHorariosPrevisaoDTO {
+  distancia_km: number | null;
+  geometria: [number, number][] | null;
+  tempos_viagem_min: number[] | null;
+  horarios_visitas: {
+    utente_id: number;
+    paragem_ordem: number;
+    inicio: string;
+    fim: string;
+  }[];
+  regresso_previsto: string;
+  duracao_visita_min: number;
+  duracao_visita_max: number;
+}
+
+export async function preverHorariosVolta(
+  data: string,
+  utenteIds: number[],
+  horaPartida: string,
+): Promise<PrevisaoHorariosVolta> {
+  const dto = await apiFetch<VoltaHorariosPrevisaoDTO>('/voltas/prever-horarios', {
+    method: 'POST',
+    body: JSON.stringify({
+      data,
+      utente_ids: utenteIds,
+      hora_partida: horaPartida,
+    }),
+  });
+  return {
+    distanciaKm: dto.distancia_km,
+    geometria: dto.geometria,
+    temposViagemMin: dto.tempos_viagem_min,
+    // O backend devolve horas locais "HH:MM:SS"; a UI (inputs type="time")
+    // trabalha com "HH:MM".
+    horariosVisitas: dto.horarios_visitas.map((horario) => ({
+      utenteId: horario.utente_id,
+      paragemOrdem: horario.paragem_ordem,
+      inicio: horario.inicio.slice(0, 5),
+      fim: horario.fim.slice(0, 5),
+    })),
+    regressoPrevisto: dto.regresso_previsto.slice(0, 5),
+    duracaoVisitaMin: dto.duracao_visita_min,
+    duracaoVisitaMax: dto.duracao_visita_max,
+  };
 }
 
 // Obtém o detalhe completo de uma volta: paragens, visitas e resumo calculado.

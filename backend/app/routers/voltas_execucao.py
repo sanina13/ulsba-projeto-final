@@ -3,6 +3,7 @@ cancelamento e retirada de visitas (com o replaneamento do resto da volta).
 
 Todas as operações devolvem a ficha atualizada através de voltas.obter().
 """
+from dataclasses import replace
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -27,7 +28,11 @@ from app.services.voltas_comum import (
     normalizar_dt,
     obter_fator_tempo_viagem,
     obter_hora_limite_beja,
+    percurso_wkt,
     tratar_erro_bd,
+    validar_horarios_reais_coerentes,
+    validar_inicio_real_apos_deslocacao,
+    validar_regresso_real_apos_deslocacao,
 )
 
 router = APIRouter(prefix="/voltas", tags=["voltas"])
@@ -85,6 +90,23 @@ def registar_horarios_reais_volta(
             detail="O regresso real não pode ser anterior à saída real.",
         )
 
+    # A saída/regresso reais não podem deixar de fora horas reais já registadas
+    # nas visitas (ex.: saída às 10:40 com uma visita começada às 10:23).
+    visitas_volta = carregar_visitas_para_ajuste(volta_id, conn)
+    validar_horarios_reais_coerentes(
+        partida_real=nova_partida_real,
+        regresso_real=novo_regresso_real,
+        visitas=visitas_volta,
+    )
+    # O regresso tem de dar tempo para a deslocação da última visita até Beja.
+    if dados.regresso_real is not None:
+        validar_regresso_real_apos_deslocacao(
+            conn,
+            volta_id=volta_id,
+            visitas=visitas_volta,
+            novo_regresso_real=novo_regresso_real,
+        )
+
     hora_limite_beja = obter_hora_limite_beja(conn)
     novo_regresso_previsto = volta["regresso_previsto"]
 
@@ -112,8 +134,12 @@ def registar_horarios_reais_volta(
         # indevidamente. Atualizando de trás para a frente, a visita mais tardia muda primeiro para um horário
         # que já não colide com nenhuma outra, e cada UPDATE seguinte nunca cria sobreposição com o que já foi
         # atualizado.
+        # Ao corrigir a saída para mais cedo o delta é negativo e as visitas
+        # recuam: aí a ordem segura é a inversa (primeiro a mais antiga), pela
+        # mesma razão.
+        ordem = reversed(ajuste.visitas_ajustadas) if ajuste.atraso_aplicado_min > 0 else ajuste.visitas_ajustadas
         with tratar_erro_bd(conn):
-            for v_ajustada in reversed(ajuste.visitas_ajustadas):
+            for v_ajustada in ordem:
                 conn.execute(
                     """
                     UPDATE visita
@@ -196,6 +222,29 @@ def registar_horarios_reais_visita(
 
     if alvo.estado == "CANCELADA":
         raise HTTPException(status_code=400, detail="Não é possível registar horários reais numa visita cancelada.")
+
+    # Confere os novos horários desta visita com a saída/regresso reais da volta.
+    validar_horarios_reais_coerentes(
+        partida_real=volta["partida_real"],
+        regresso_real=volta["regresso_real"],
+        visitas=[
+            replace(
+                alvo,
+                inicio_real=dados.inicio_real if dados.inicio_real is not None else alvo.inicio_real,
+                fim_real=dados.fim_real if dados.fim_real is not None else alvo.fim_real,
+            )
+        ],
+    )
+
+    if dados.inicio_real is not None:
+        validar_inicio_real_apos_deslocacao(
+            conn,
+            volta_id=volta_id,
+            partida_real=volta["partida_real"],
+            visitas=visitas,
+            visita_id=visita_id,
+            novo_inicio_real=dados.inicio_real,
+        )
 
     hora_limite_beja = obter_hora_limite_beja(conn)
 
@@ -456,21 +505,25 @@ def retirar_visita(
         if regresso is not None:
             conn.execute("UPDATE volta SET regresso_previsto = %s WHERE id = %s", (regresso, volta_id))
         if rota is not None:
-            # A volta passa a ter a distância e a deslocação da rota que sobra.
+            # A volta passa a ter a distância, a deslocação e o percurso da rota que sobra.
             conn.execute(
                 """
                 UPDATE volta
                 SET distancia_estimada_km = %s, metodo_distancia = 'ENCAMINHAMENTO_EXTERNO',
-                    tempo_deslocacao_estimado_min = %s
+                    tempo_deslocacao_estimado_min = %s, percurso_estimado = ST_GeogFromText(%s)
                 WHERE id = %s
                 """,
-                (rota["distancia_km"], sum(tempos_viagem_min), volta_id),
+                (rota["distancia_km"], sum(tempos_viagem_min), percurso_wkt(rota), volta_id),
             )
             for paragem_id, troco in zip(grupos, rota["trocos"]):
                 conn.execute(
                     "UPDATE paragem SET distancia_desde_anterior_km = %s WHERE id = %s",
                     (troco["distancia_km"], paragem_id),
                 )
+        else:
+            # Sem rota nova, o percurso guardado ainda passava pela paragem
+            # retirada: apaga-se para o mapa não mostrar um caminho errado.
+            conn.execute("UPDATE volta SET percurso_estimado = NULL WHERE id = %s", (volta_id,))
         commit_ou_erro(conn)
 
     return obter(volta_id, conn, utilizador)
