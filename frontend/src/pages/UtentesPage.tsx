@@ -1,12 +1,13 @@
 import React, { useState, useEffect } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { getUtentes } from '../services/utenteService'
+import { useLocation, useNavigate } from 'react-router-dom';
+import { getUtenteById, getUtentes } from '../services/utenteService'
 import type { Utente } from '../types/utente'
 import { getNivelPrioridade, getNivelComplexidade } from '@/config/niveis';
 import VerUtenteModal from '../components/VerUtenteModal';
 import EditarUtenteModal from '../components/EditarUtenteModal';
 import FiltrosUtentesPainel from '../components/FiltrosUtentesPainel';
 import EcraCarregamento from '../components/EcraCarregamento';
+import { useSituacaoVisitas } from '../hooks/useSituacaoVisitas';
 import { comAtrasoMinimo } from '../utils/comAtrasoMinimo';
 import { filtrarUtentes, filtrosVazios, type FiltrosUtentes } from '../utils/filtrosUtentes';
 import { formatarData } from '../utils/formatarData';
@@ -19,6 +20,7 @@ const UtentesPage: React.FC = () => {
 
   const [filtros, setFiltros] = useState<FiltrosUtentes>(filtrosVazios);
 
+  const situacaoVisitas = useSituacaoVisitas();
   const [filtrosAbertos, setFiltrosAbertos] = useState(false);
 
   const [utenteEmFoco, setUtenteEmFoco] = useState<Utente | null>(null);
@@ -29,15 +31,25 @@ const UtentesPage: React.FC = () => {
   const ITENS_POR_PAGINA = 10;
 
   const navigate = useNavigate();
+  const location = useLocation();
 
   // comAtrasoMinimo garante um tempo mínimo no ecrã de carregamento, para não
   // "piscar" quando a resposta do servidor é demasiado rápida.
   useEffect(() => {
-    comAtrasoMinimo(getUtentes())
+    comAtrasoMinimo(getUtentes({ incluirInativos: true }))
       .then(setUtentes)
       .catch(() => setUtentes([]))
       .finally(() => setCarregando(false));
   }, []);
+
+  useEffect(() => {
+    const utenteId = (location.state as { utenteId?: string | number } | null)?.utenteId;
+    if (!utenteId) return;
+    getUtenteById(String(utenteId)).then((utente) => {
+      setUtenteEmFoco(utente);
+      setModalVerAberto(true);
+    }).catch(() => undefined);
+  }, [location.state]);
 
   // Função auxiliar para renderizar a cor certa da prioridade
   const getBadgePrioridade = (prioridade: string) => {
@@ -54,7 +66,7 @@ const UtentesPage: React.FC = () => {
     }
 
     return (
-      <span className='badge fw-normal px-2 py-1' style={{ backgroundColor: nivel.corDot, color: nivel.corTexto }}>
+      <span className='badge fw-normal px-2 py-1' style={{ backgroundColor: nivel.corBg, color: nivel.corTexto }}>
         {nivel.label}
       </span>
     );
@@ -85,10 +97,12 @@ const UtentesPage: React.FC = () => {
   };
 
   // Aplica primeiro os filtros avançados (painel de filtros) e depois a
-  // pesquisa livre por nome ou número de utente, só no texto já filtrado.
+  // pesquisa livre por nome, número de utente ou localidade, só no texto já filtrado.
   const termo = termoPesquisa.trim().toLowerCase();
-  const utentesFiltrados = filtrarUtentes(utentes, filtros).filter((u) =>
-    !termo || u.nome.toLowerCase().includes(termo) || u.numeroUtente.toLowerCase().includes(termo),
+  const utentesFiltrados = filtrarUtentes(utentes, filtros, situacaoVisitas.porUtente).filter((u) =>
+    // Os inativos só aparecem quando se pedem explicitamente (RF03).
+    (u.estado !== 'Inativo' || filtros.estado === 'Inativo') &&
+    (!termo || u.nome.toLowerCase().includes(termo) || u.numeroUtente.toLowerCase().includes(termo) || u.localidade.toLowerCase().includes(termo)),
   );
 
   // Paginação client-side sobre a lista já filtrada. paginaValida garante que,
@@ -142,7 +156,7 @@ const UtentesPage: React.FC = () => {
       <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-4">
         <div>
           <h1 className="h4 fw-bold text-dark mb-1">Lista de Utentes</h1>
-          <p className="text-muted mb-0 small">Gestão e consulta do diretório de pacientes</p>
+          <p className="text-muted mb-0 small">Gestão e consulta do diretório de utentes</p>
         </div>
         <button
           className="btn btn-success d-flex align-items-center gap-2 shadow-sm"
@@ -165,7 +179,7 @@ const UtentesPage: React.FC = () => {
             <input
               type="text"
               className="form-control bg-light border-start-0"
-              placeholder="Pesquisar por nome ou número..."
+              placeholder="Pesquisar por nome, número ou localidade..."
               value={termoPesquisa}
               onChange={(e) => {
                 setTermoPesquisa(e.target.value);
@@ -185,6 +199,8 @@ const UtentesPage: React.FC = () => {
           <FiltrosUtentesPainel
             utentes={utentes}
             filtros={filtros}
+            situacaoVisitas={situacaoVisitas}
+            rotuloTodosEstados="Todos (exceto inativos)"
             onChange={(novosFiltros) => {
               setFiltros(novosFiltros);
               setPaginaAtual(1);

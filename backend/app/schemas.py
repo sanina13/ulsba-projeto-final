@@ -76,6 +76,7 @@ class UtenteResumo(BaseModel):
     contacto_telefonico: Optional[str]
     urgencia_designacao: Optional[str]
     urgencia_cor: Optional[str]
+    local_tipo: Optional[str] = None
     complexidade_designacao: Optional[str]
     equipa_responsavel_codigo: Optional[str]
     ultima_visita: Optional[datetime]
@@ -313,6 +314,8 @@ class VoltaResumo(BaseModel):
 class VoltaHorariosReaisAtualizar(BaseModel):
     partida_real: Optional[datetime] = None
     regresso_real: Optional[datetime] = None
+    confirmar: bool = False
+    token_previsao: Optional[str] = None
 
 
 # Corpo para registar o início/fim reais de uma visita (paragem de uma
@@ -320,6 +323,8 @@ class VoltaHorariosReaisAtualizar(BaseModel):
 class VisitaHorariosReaisAtualizar(BaseModel):
     inicio_real: Optional[datetime] = None
     fim_real: Optional[datetime] = None
+    confirmar: bool = False
+    token_previsao: Optional[str] = None
 
 
 # Visitas no Calendário (Vista Utente)
